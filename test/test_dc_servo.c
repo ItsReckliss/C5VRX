@@ -74,6 +74,15 @@ static int run(double off_i, double off_q, double slope_i, double slope_q, doubl
 
 int main(void)
 {
+    check("low stage can trim past the old positive and negative limits",
+          dc_servo_low_dac_step(250 + 192, 16) == 16 &&
+          dc_servo_low_dac_step(250 - 192, -16) == -16);
+    check("low stage stops at physical DAC rails",
+          dc_servo_low_dac_step(508, 16) == 3 && dc_servo_low_dac_step(3, -16) == -3 &&
+          dc_servo_low_dac_step(511, 16) == 0 && dc_servo_low_dac_step(0, -16) == 0);
+    check("low row can leave a rail exceeded by another row's stage trim",
+          dc_servo_low_dac_step(525, -4) == -4 && dc_servo_low_dac_step(-14, 4) == 4 &&
+          dc_servo_low_dac_step(525, 4) == 0 && dc_servo_low_dac_step(-14, -4) == 0);
     dc_servo_t s;
     int dc[2];
     check("too few samples: no estimate", !dc_servo_mean(0, 0, DC_SERVO_MIN_SAMPLES - 1u, dc));

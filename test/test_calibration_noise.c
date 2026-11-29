@@ -51,8 +51,34 @@ static int clip(const uint8_t *s)
     }
     return (int)(rail * 1000u / 256u);
 }
+static void test_dc_probe_and_pass(void)
+{
+    unsigned i[16] = {[15] = 100}, q[16] = {[0] = 100};
+    assert(!cal_dco_noise_measurable(i, q, 100));
+    i[15] = 76; i[7] = 24;
+    assert(!cal_dco_noise_measurable(i, q, 100));
+    i[15] = 75; i[7] = 25;
+    assert(cal_dco_noise_measurable(i, q, 100));
+    i[15] = 100; i[7] = 0; q[0] = 2; q[8] = 98;
+    assert(cal_dco_noise_measurable(i, q, 100));
+
+    memset(q, 0, sizeof(q));
+    i[15] = q[15] = 30;
+    i[0] = q[0] = 40;
+    i[1] = q[1] = 30;
+    assert(cal_dco_noise_measurable(i, q, 100));
+
+    assert(!strcmp(cal_dco_pass_result("done", 1, 0), "rows_unresolved"));
+    assert(!strcmp(cal_dco_pass_result("floor", 0, 1), "rows_unresolved"));
+    assert(!strcmp(cal_dco_pass_result("done", 0, 0), "done"));
+    assert(!strcmp(cal_dco_pass_result("floor", 0, 0), "floor"));
+    assert(!strcmp(cal_dco_pass_result("timeout", 1, 1), "timeout"));
+    assert(!strcmp(cal_dco_pass_result("carrier_detected", 1, 1), "carrier_detected"));
+}
+
 int main(void)
 {
+    test_dc_probe_and_pass();
     static uint8_t s[N];
     unsigned width, nbw, env;
     int clipping;

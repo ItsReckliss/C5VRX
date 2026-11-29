@@ -46,6 +46,25 @@ static inline const char *cal_channel_quiet(const uint8_t *s, unsigned windows, 
     if (windows < 16u) return "probe_failed";
     return dsp_quiet_reason(s, windows * 256u, env, clip);
 }
+/* A quiet probe can have a narrow histogram because DC pins it to a rail.
+ * The quiet-channel gate still rejects carriers before the histogram test. */
+static inline bool cal_dco_noise_measurable(const unsigned hi[16], const unsigned hq[16], unsigned n)
+{
+    if ((hi[7] + hi[8]) * 4u >= n || (hq[7] + hq[8]) * 4u >= n) return true;
+    unsigned ci = 0, cq = 0;
+    for (unsigned c = 0; c < 16u; ++c) {
+        ci += hi[c] * 20u >= n;
+        cq += hq[c] * 20u >= n;
+    }
+    return ci >= 3u && cq >= 3u;
+}
+
+static inline const char *cal_dco_pass_result(const char *why, unsigned missing, unsigned templates)
+{
+    if ((missing || templates) && (!strcmp(why, "floor") || !strcmp(why, "done"))) return "rows_unresolved";
+    return why;
+}
+
 static inline bool cal_setting_quiet(unsigned env, int clip) { return env <= dsp_quiet_limit(clip); }
 static inline bool cal_setting_carrier(unsigned env, int clip)
 {
