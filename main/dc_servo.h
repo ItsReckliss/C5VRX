@@ -376,6 +376,14 @@ static inline int dc_servo_dac_code(int code)
     return code < 0 ? 0 : code > 511 ? 511 : code;
 }
 
+/* A stage trim can put an adjacent low row past a rail. Calculate its
+ * physical step from the clamped code so the loop can still move inward. */
+static inline int dc_servo_low_dac_step(int code, int requested)
+{
+    const int held = dc_servo_dac_code(code);
+    return dc_servo_dac_code(held + requested) - held;
+}
+
 static inline bool dc_servo_at_rail(int code, int step)
 {
     return (code <= 0 && step < 0) || (code >= 511 && step > 0);

@@ -163,6 +163,7 @@ static void startup_phase(bool full)
 {
     const bool manual = true;
     s_startup = true;
+    s_dco_last_why = "not_run";
     cal_dc_noise_cache_clear();
     {
         const uint8_t m = manual;
@@ -242,7 +243,8 @@ static void startup_phase(bool full)
             snprintf(line1, sizeof(line1), "DC: %u TEMPLATE %u MISSING", templ, missing);
             snprintf(line2, sizeof(line2), "%s: VTX OFF, CALIBRATE AGAIN",
                      !strcmp(s_dco_last_why, "carrier_detected") || !strcmp(s_dco_last_why, "need_vtx_off") ? "CARRIER" :
-                     !strcmp(s_dco_last_why, "timeout") ? "TIMEOUT" : "STOPPED");
+                     !strcmp(s_dco_last_why, "timeout") ? "TIMEOUT" :
+                     !strcmp(s_dco_last_why, "rows_unresolved") ? "ROWS UNRESOLVED" : "STOPPED");
         }
         printf("CAL_RESULT dc=%s why=%s template_rows=%u missing_rows=%u filter=%s\n", dc_ok ? "complete" : "incomplete",
                s_dco_last_why, templ, missing, s_filter_result);

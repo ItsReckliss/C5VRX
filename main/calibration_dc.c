@@ -403,7 +403,7 @@ static inline bool low_base_ok(unsigned g) { return (s_low_base_ok[low_idx(g) >>
 static bool dco_low_codes(uint8_t g, int code[2])
 {
     const int st = dc_low_stage(g);
-    if (st < 0 || s_dco.freq != rf_frequency_mhz()) return false;
+    if (st < 0 || s_dco_banned[g] || s_dco.freq != rf_frequency_mhz()) return false;
     if (!low_base_ok(g)) {
         int pair[2];
         if (phy_dco_held() || !phy_dco_read_pair(pair)) { ++s_low_read_fails; return false; }
@@ -411,10 +411,8 @@ static bool dco_low_codes(uint8_t g, int code[2])
         s_low_base[low_idx(g)][1] = (int16_t)pair[1];
         s_low_base_ok[low_idx(g) >> 3] |= (uint8_t)(1u << (low_idx(g) & 7u));
     }
-    for (unsigned a = 0; a < 2; ++a) {
-        const int v = s_low_base[low_idx(g)][a] + s_low_trim[st][a];
-        code[a] = v < 0 ? 0 : v > 511 ? 511 : v;
-    }
+    for (unsigned a = 0; a < 2; ++a)
+        code[a] = dc_servo_dac_code(s_low_base[low_idx(g)][a] + s_low_trim[st][a]);
     ++s_low_holds;
     return true;
 }
@@ -550,9 +548,7 @@ static int noise_measurable(void)
         n += sizeof(buf);
     }
     if (n < 4u * sizeof(buf)) return NOISE_PROBE_FAILED;
-    unsigned ci = 0, cq = 0;
-    for (unsigned c = 0; c < 16u; ++c) { ci += hi[c] * 20u >= n; cq += hq[c] * 20u >= n; }
-    return ci >= 3u && cq >= 3u ? NOISE_MEASURABLE : NOISE_BELOW_STEP;
+    return cal_dco_noise_measurable(hi, hq, n) ? NOISE_MEASURABLE : NOISE_BELOW_STEP;
 }
 
 /* With a VTX on: a strong FM carrier lies on a circle around the true DC,
@@ -681,6 +677,10 @@ static int dco_quiet_search(uint8_t g, const int *seed)
                 s_dco.e[g].valid = 0;                /* not converged: missing, repaired from a neighbour */
                 printf("DCO row=%u not_converged residual=%d/%d\n", g, e.residual_mcells[0], e.residual_mcells[1]);
             }
+        } else if (s_dco.e[g].valid == DCO_ROW_FLOOR) {
+            /* This probe measured dither or clipping, so an old FLOOR
+             * result is no longer valid even if the fit did not converge. */
+            s_dco.e[g].valid = 0;
         }
         s_dco_found_us[g] = esp_timer_get_time();
         ++s_dco_searches;
@@ -745,6 +745,7 @@ static void dco_repair_rows(int64_t deadline)
 static const char *dco_quiet_rows(bool manual, bool refine, int64_t deadline, const char *line1, unsigned *done_out)
 {
     if (!receiver_pause("DCO_BATCH")) return "busy";
+    if (manual) s_dco_floor = 0;
     const uint8_t restore_gain = s_current_gain;
     s_dco_batch = true;
     const int64_t t0 = esp_timer_get_time();
@@ -904,12 +905,14 @@ void dco_startup(bool manual, int64_t deadline)
         printf("DCO startup carrier=%u result=%s gain=%u missing_rows=%u (VTX off measures all rows)\n",
                carrier, ok ? "stored_current_row" : "skip", s_current_gain, missing);
     }
+    why = cal_dco_pass_result(why, dco_rows(0), dco_template_rows());
     const bool complete = !strcmp(why, "floor") || !strcmp(why, "done");
     s_dco_last_why = why;
     /* The noise floor ends the search before the last row: that is the
      * normal end, not a stall, so the bar completes and says so. */
     if (complete)
-        status_screen("DC CALIBRATED", "LOWER GAINS NEED NO DC CORRECTION", "", 100);
+        status_screen("DC CALIBRATED", !strcmp(why, "floor") ? "LOWER GAINS NEED NO DC CORRECTION" :
+                      "DC TABLE COMPLETE", "", 100);
     else
         status_screen("DC NOT COMPLETE", why, "USE MENU > CALIBRATE", -1);
     vTaskDelay(pdMS_TO_TICKS(800));
@@ -1017,6 +1020,7 @@ void dco_startup_profiles(bool manual, int64_t deadline)
         for (unsigned k = 0; k < n; ++k) dup |= rf_filter_equal(todo[k], f);
         if (!dup) todo[n++] = f;
     }
+    const char *const live_why = s_dco_last_why;
     for (unsigned k = 0; k < n && esp_timer_get_time() < deadline; ++k) {
         printf("DCO startup profile_filter bw20=%u code=%d skirt=%u\n", (unsigned)todo[k].bw20, todo[k].code,
                (unsigned)todo[k].skirt);
@@ -1030,6 +1034,7 @@ void dco_startup_profiles(bool manual, int64_t deadline)
         if (!rf_set_filter(live)) printf("DCO startup error: live filter not restored\n");
         dco_select();
     }
+    s_dco_last_why = live_why;
     for (unsigned k = 0; k < DCO_READY_MAX; ++k)
         if (s_dco_ready[k].freq)
             printf("DCO_READY freq=%u filter_key=%04x ready=%u\n", s_dco_ready[k].freq, s_dco_ready[k].key,
@@ -1185,8 +1190,12 @@ static bool servo_write_active(uint8_t g, const int step[2], int applied[2], boo
  * a chance to correct the row unless it has confirmed outward DAC saturation. */
 static bool dc_servo_can_fix(unsigned g)
 {
-    if (!s_servo_ready || s_dc_fault || s_servo_phase_hold || g < s_dco.lo || g > s_dco.hi || g > ARC_VENDOR_GAIN_MAX ||
-        s_dco.e[g].valid != DCO_ROW_OK || s_dco_banned[g]) return false;
+    if (!s_servo_ready || s_dc_fault || s_servo_phase_hold || g > ARC_VENDOR_GAIN_MAX || s_dco_banned[g])
+        return false;
+    if (g < s_dco.lo)
+        return dc_low_stage(g) >= 0 && low_base_ok(g) && phy_dco_held() &&
+               (s_servo_rail_gain != g || !dc_fault_live());
+    if (g > s_dco.hi || s_dco.e[g].valid != DCO_ROW_OK) return false;
     if (s_servo_rail_gain != g || !dc_fault_live()) return true;
     for (unsigned a = 0; a < 2; ++a) {
         const int code = dco_trimmed(g, a);
@@ -1195,61 +1204,68 @@ static bool dc_servo_can_fix(unsigned g)
     return true;
 }
 
-/* The rows under the table (dco_low_codes): one servo slot and one trim per
- * RF stage. The trim moves every row of the stage, so a step resets the
- * stage's sums; a visit to another row of the stage is no evidence for the
- * slot's last step (forgotten). The same means, sign-bit bracketing and
- * trim limit as the template rows; no adoption, nothing stored. */
-static void servo_low_rows(void)
+/* Low rows share one trim per RF stage. Act on the held row so each
+ * change updates the live DAC and the stage model together. */
+static void servo_low_row(void)
 {
-    for (unsigned g = DC_LOW_ROW0; g < s_dco.lo && g < DC_SERVO_ROW0; ++g) {
-        const int st = dc_low_stage(g);
-        if (st < 0 || !low_base_ok(g)) continue;
-        const unsigned slot = DC_SERVO_TABLE_ROWS + (unsigned)st;
-        int64_t si, sq;
-        uint32_t samples, neg[2], need = DC_SERVO_MIN_SAMPLES, peek_neg[2], peek_n;
-        if (receiver_dc_peek_row((uint8_t)g, peek_neg, &peek_n) && peek_n >= DC_SERVO_FAST_SAMPLES &&
-            (dc_servo_saturated(dc_servo_pneg(peek_neg[0], peek_n)) || dc_servo_saturated(dc_servo_pneg(peek_neg[1], peek_n))))
-            need = DC_SERVO_FAST_SAMPLES;
-        if (!receiver_dc_take_row((uint8_t)g, need, &si, &sq, neg, &samples)) continue;
-        if (samples < DC_SERVO_MIN_SAMPLES) {
-            si = si * (int64_t)DC_SERVO_MIN_SAMPLES / (int64_t)samples;
-            sq = sq * (int64_t)DC_SERVO_MIN_SAMPLES / (int64_t)samples;
-            neg[0] = (uint32_t)((uint64_t)neg[0] * DC_SERVO_MIN_SAMPLES / samples);
-            neg[1] = (uint32_t)((uint64_t)neg[1] * DC_SERVO_MIN_SAMPLES / samples);
-            samples = DC_SERVO_MIN_SAMPLES;
-        }
-        int dc[2];
-        if (!dc_servo_mean(si, sq, samples, dc)) continue;
-        const int pneg[2] = {dc_servo_pneg(neg[0], samples), dc_servo_pneg(neg[1], samples)};
-        if (g == s_current_gain) { s_servo_dc[0] = dc[0]; s_servo_dc[1] = dc[1]; s_servo_dc_us = esp_timer_get_time(); }
-        if (s_low_slot_row[st] != g) { dc_servo_forget_step(&s_servo, slot); s_low_slot_row[st] = (uint8_t)g; }
-        int step[2];
-        dc_servo_decide_sign(&s_servo, slot, dc, pneg, step);
-        for (int a = 0; a < 2; ++a) {
-            if (s_low_trim[st][a] + step[a] > DC_TRIM_MAX_TEMPLATE) step[a] = DC_TRIM_MAX_TEMPLATE - s_low_trim[st][a];
-            if (s_low_trim[st][a] + step[a] < -DC_TRIM_MAX_TEMPLATE) step[a] = -DC_TRIM_MAX_TEMPLATE - s_low_trim[st][a];
-        }
-        if (!step[0] && !step[1]) continue;
-        int applied[2] = {step[0], step[1]};
-        bool fault = false;
-        if (g == s_current_gain && phy_dco_held() && !servo_write_active((uint8_t)g, step, applied, &fault)) {
-            if (!fault) { ++s_servo_skip[3]; continue; }
-            s_dc_fault = true;
-            (void)receiver_pause("DC_LIVE_RESTORE_FAILED");
-            printf("DC_SERVO fault=restore_failed gain=%u (low stage %d); gain owner paused\n", g, st + (int)DC_LOW_STAGE_FIRST);
-            const uint8_t code = 1;
-            flightlog_event(FLOG_E_FAULT, &code, 1);
-            return;
-        }
-        s_low_trim[st][0] = (int16_t)(s_low_trim[st][0] + applied[0]);
-        s_low_trim[st][1] = (int16_t)(s_low_trim[st][1] + applied[1]);
-        for (unsigned r = DC_LOW_ROW0; r < s_dco.lo && r < DC_SERVO_ROW0; ++r)
-            if (dc_low_stage(r) == st) receiver_dc_reset_row((uint8_t)r);
-        dc_servo_applied(&s_servo, slot, dc, applied);
-        ++s_low_steps;
-        ++s_servo_writes;
+    const uint8_t g = s_current_gain;
+    const int st = dc_low_stage(g);
+    if (st < 0 || !low_base_ok(g) || s_dco_banned[g] || !phy_dco_held()) return;
+    const unsigned slot = DC_SERVO_TABLE_ROWS + (unsigned)st;
+    int64_t si, sq;
+    uint32_t samples, neg[2], need = DC_SERVO_MIN_SAMPLES, peek_neg[2], peek_n;
+    if (receiver_dc_peek_row(g, peek_neg, &peek_n) && peek_n >= DC_SERVO_FAST_SAMPLES &&
+        (dc_servo_saturated(dc_servo_pneg(peek_neg[0], peek_n)) || dc_servo_saturated(dc_servo_pneg(peek_neg[1], peek_n))))
+        need = DC_SERVO_FAST_SAMPLES;
+    if (!receiver_dc_take_row(g, need, &si, &sq, neg, &samples)) return;
+    if (samples < DC_SERVO_MIN_SAMPLES) {
+        si = si * (int64_t)DC_SERVO_MIN_SAMPLES / (int64_t)samples;
+        sq = sq * (int64_t)DC_SERVO_MIN_SAMPLES / (int64_t)samples;
+        neg[0] = (uint32_t)((uint64_t)neg[0] * DC_SERVO_MIN_SAMPLES / samples);
+        neg[1] = (uint32_t)((uint64_t)neg[1] * DC_SERVO_MIN_SAMPLES / samples);
+        samples = DC_SERVO_MIN_SAMPLES;
     }
+    int dc[2];
+    if (!dc_servo_mean(si, sq, samples, dc) || g != s_current_gain) return;
+    const int pneg[2] = {dc_servo_pneg(neg[0], samples), dc_servo_pneg(neg[1], samples)};
+    s_servo_dc[0] = dc[0];
+    s_servo_dc[1] = dc[1];
+    s_servo_dc_us = esp_timer_get_time();
+    if (s_low_slot_row[st] != g) {
+        dc_servo_forget_step(&s_servo, slot);
+        s_low_slot_row[st] = g;
+    }
+    int step[2], raw[2];
+    bool rail = false;
+    dc_servo_decide_sign(&s_servo, slot, dc, pneg, step);
+    for (unsigned a = 0; a < 2; ++a) {
+        raw[a] = s_low_base[low_idx(g)][a] + s_low_trim[st][a];
+        rail |= dc_servo_at_rail(raw[a], step[a]) && abs(dc[a]) > DC_FAULT_DC_MCELLS;
+        step[a] = dc_servo_low_dac_step(raw[a], step[a]);
+    }
+    s_servo_rail_gain = rail ? g : UINT8_MAX;
+    if (rail) dc_fault_mark(2u, g);
+    if (!step[0] && !step[1]) return;
+
+    int applied[2];
+    bool fault = false;
+    const bool wrote = servo_write_active(g, step, applied, &fault);
+    if (fault) {
+        s_dc_fault = true;
+        (void)receiver_pause("DC_LIVE_RESTORE_FAILED");
+        printf("DC_SERVO fault=restore_failed gain=%u (low stage %d); gain owner paused\n", g, st + (int)DC_LOW_STAGE_FIRST);
+        const uint8_t code = 1;
+        flightlog_event(FLOG_E_FAULT, &code, 1);
+        return;
+    }
+    if (!wrote) { ++s_servo_skip[3]; return; }
+    for (unsigned a = 0; a < 2; ++a)
+        if (applied[a]) s_low_trim[st][a] += dc_servo_dac_code(raw[a]) + applied[a] - raw[a];
+    for (unsigned r = DC_LOW_ROW0; r < s_dco.lo && r < DC_SERVO_ROW0; ++r)
+        if (dc_low_stage(r) == st) receiver_dc_reset_row((uint8_t)r);
+    dc_servo_applied(&s_servo, slot, dc, applied);
+    ++s_low_steps;
+    ++s_servo_writes;
 }
 
 void servo_service(void)
@@ -1393,7 +1409,7 @@ void servo_service(void)
         dc_servo_applied(&s_servo, sr, dc, applied);
         ++s_servo_writes;
     }
-    servo_low_rows();
+    servo_low_row();
 }
 static cal_persist_t s_dc_persist;
 
