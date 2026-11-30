@@ -201,9 +201,9 @@ summary { cursor: pointer; color: #b0b7c1; min-height: 32px; }
   main { padding-top: 24px; }
 }
 @media (max-width: 540px) {
-  .header-inner { padding: 14px 16px; }
+  .header-inner { padding: 14px 16px; gap: 12px; }
   .logo { width: 124px; }
-  .links { gap: 14px; font-size: 12px; }
+  .links { gap: 6px 10px; flex-wrap: wrap; justify-content: flex-end; font-size: 12px; }
   .workspace { padding: 0 16px; }
   .panel { padding: 18px; }
   .terminal-panel { padding: 0; }
