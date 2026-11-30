@@ -86,6 +86,7 @@ static int64_t s_dco_ban_until[ARC_VENDOR_GAIN_MAX + 1u], s_dco_ban_len[ARC_VEND
 static uint32_t s_dco_unbans, s_dco_guard_deferred;
 static bool dc_servo_can_fix(unsigned g);
 static uint8_t s_dco_floor;
+static uint32_t s_dco_floor_promoted;
 static bool s_dco_dirty;
 uint32_t s_dco_searches;
 static uint32_t s_dco_hook_holds, s_dco_aborts, s_dco_carrier_searches;
@@ -243,7 +244,8 @@ static void dco_preset_fill(void);
 /* Live DC fault: a row the servo cannot hold. It used to be silent (board
  * 2026-10-27: G83 off the ADC for minutes after a walk, the menu clean and
  * the calibration answering "VTX on"). Reasons: 1 the guard released a
- * held row, 2 the DAC is at a rail with unresolved outward demand. Shown
+ * held row, 2 the DAC is at a rail with unresolved outward demand,
+ * 3 a row cannot be held and persistent DC saturates its sign share. Shown
  * as DC CAL! in the menu for DC_FAULT_SHOW_US after the last evidence, in
  * T (DC_FAULT) and once per episode in the flight log (DC_CAL_NEEDED). */
 #define DC_FAULT_SHOW_US 10000000LL
@@ -251,7 +253,10 @@ static void dco_preset_fill(void);
 static uint8_t s_dcf_reason, s_dcf_gain;
 static int64_t s_dcf_us;
 static uint32_t s_dcf_episodes;
-static const char *dc_fault_name(uint8_t r) { return r == 1 ? "released" : r == 2 ? "trim_limit" : "none"; }
+static const char *dc_fault_name(uint8_t r)
+{
+    return r == 1 ? "released" : r == 2 ? "trim_limit" : r == 3 ? "unheld_dc" : "none";
+}
 static bool dc_fault_live(void) { return s_dcf_reason && esp_timer_get_time() - s_dcf_us < DC_FAULT_SHOW_US; }
 static void dc_fault_mark(uint8_t reason, uint8_t g)
 {
@@ -872,16 +877,24 @@ void dco_startup(bool manual, int64_t deadline)
     const bool stale = dco_filter_stale(results,
         dco_filter_same(s_dco.filter_code, s_dco.filter_skirt, s_dco.filter_bw20, live.code, (int)live.skirt,
                         live.bw20));
-    if (stale && !dco_template_rows()) {
-        for (unsigned g = s_dco.lo; g <= s_dco.hi && g <= ARC_VENDOR_GAIN_MAX; ++g)
-            if (s_dco.e[g].valid) dco_mask_put(s_dco_templ, g, true);
+    const rf_filter_t stored = {s_dco.filter_code, (unsigned)s_dco.filter_skirt, s_dco.filter_bw20};
+    if (stale) {
+        if (!dco_template_rows()) {
+            for (unsigned g = s_dco.lo; g <= s_dco.hi && g <= ARC_VENDOR_GAIN_MAX; ++g)
+                if (s_dco.e[g].valid) dco_mask_put(s_dco_templ, g, true);
+        }
+        /* The template mask carries the provenance of borrowed rows. Record
+         * the destination now so newly measured rows survive a partial pass. */
+        s_dco.filter_code = live.code;
+        s_dco.filter_skirt = (int8_t)live.skirt;
+        s_dco.filter_bw20 = live.bw20;
         s_dco_dirty = true;
     }
     const unsigned templ = dco_template_rows();
     if (stale)
         printf("DCO startup filter_stale=1 table_bw20=%u table_code=%d table_skirt=%d live_bw20=%u live_code=%d "
-               "live_skirt=%u rows_to_measure=%u\n", (unsigned)s_dco.filter_bw20, (int)s_dco.filter_code,
-               (int)s_dco.filter_skirt, (unsigned)live.bw20, live.code, (unsigned)live.skirt, templ);
+               "live_skirt=%u rows_to_measure=%u\n", (unsigned)stored.bw20, stored.code,
+               (unsigned)stored.skirt, (unsigned)live.bw20, live.code, (unsigned)live.skirt, templ);
     /* Template rows from another channel are replaced only when the own
      * channel can be measured without a detour (VTX off at boot); rows of
      * another filter also go to a quiet channel. */
@@ -916,12 +929,6 @@ void dco_startup(bool manual, int64_t deadline)
     else
         status_screen("DC NOT COMPLETE", why, "USE MENU > CALIBRATE", -1);
     vTaskDelay(pdMS_TO_TICKS(800));
-    if (stale && complete && !dco_template_rows()) {
-        s_dco.filter_code = live.code;          /* every row now has a result in the live filter */
-        s_dco.filter_skirt = (int8_t)live.skirt;
-        s_dco.filter_bw20 = live.bw20;
-        s_dco_dirty = true;
-    }
     if (s_dco_dirty && dco_save()) s_dco_dirty = false;
     printf("DCO startup where=%s result=%s searched=%u rows=%u floor_rows=%u missing=%u template_rows=%u "
            "floor_from_gain=%u\n", where, why, done, dco_valid_rows(), dco_rows(DCO_ROW_FLOOR), dco_rows(0),
@@ -1268,10 +1275,46 @@ static void servo_low_row(void)
     ++s_servo_writes;
 }
 
+/* Backport of Triversity #32. Hold the chip's current codes first, then
+ * seed the template with the current model correction already absorbed. */
+static bool dco_promote_live_row(uint8_t g, uint32_t gain_epoch, const int dc[2])
+{
+    if (!phy_try_actuator(phy_generation())) return false;
+    int pair[2];
+    const bool held = g == s_current_gain && gain_epoch == s_gain_epoch &&
+                      s_servo_ctx.control == s_control_epoch && s_dco.freq == rf_frequency_mhz() &&
+                      s_dco_serving == live_filter_key() && quiet_owner() && !phy_dco_held() &&
+                      phy_dco_read_pair(pair) && phy_dco_hold(pair[0], pair[1]) == ESP_OK;
+    if (held) {
+        const unsigned row = mrow(g);
+        for (unsigned a = 0; a < 2; ++a) {
+            s_dco.e[g].code[a] = (int16_t)pair[a];
+            s_dco.e[g].residual_mcells[a] = (int16_t)dc[a];
+            s_dc_model.absorbed[row][a] = (int16_t)(s_dc_model.shared[a] +
+                                                   dc_model_local(&s_dc_model, row, a, true));
+        }
+        s_dco.e[g].valid = DCO_ROW_OK;
+        dco_mask_put(s_dco_templ, g, true);
+        if (g < s_dco_floor) s_dco_floor = g;
+        ++s_dco_floor_promoted;
+        dc_trim_invalidate();
+        receiver_dc_reset_row(g);
+    }
+    phy_end_actuator();
+    return held;
+}
+
 void servo_service(void)
 {
+    static uint32_t unheld_epoch;
+    static unsigned unheld_run;
+    if (unheld_epoch != s_gain_epoch) {
+        unheld_epoch = s_gain_epoch;
+        unheld_run = 0;
+    }
     if (!s_servo_ready) { dc_servo_init(&s_servo); s_servo_ready = true; }
     if (experimental_transfer_active() || s_dc_fault || s_startup || !quiet_owner() || rf_lane() != RF_LANE_ULTRAFINE) {
+        unheld_run = 0;
         ++s_servo_skip[0];
         return;
     }
@@ -1281,6 +1324,7 @@ void servo_service(void)
      * the IQ fully clipped. Correct DC only on a settled phase; F repairs it.
      * NOISE_LIMITED is no phase fault (every position reads the same noise). */
     if (!calibration_sphase_settled()) {
+        unheld_run = 0;
         if (!s_servo_phase_hold) {
             dc_servo_forget_all(&s_servo);
             memset(s_adopt_run, 0, sizeof(s_adopt_run));
@@ -1295,6 +1339,7 @@ void servo_service(void)
     if (s_servo_ctx.control != s_control_epoch || s_servo_ctx.reloads != s_dco_reloads ||
         s_servo_ctx.freq != rf_frequency_mhz() || s_servo_ctx.key != live_filter_key()) {
         dc_servo_forget_all(&s_servo);
+        unheld_run = 0;
         s_servo_ctx.control = s_control_epoch; s_servo_ctx.reloads = s_dco_reloads;
         s_servo_ctx.freq = rf_frequency_mhz(); s_servo_ctx.key = live_filter_key();
     }
@@ -1314,6 +1359,7 @@ void servo_service(void)
         if (receiver_dc_peek_row(g, peek_neg, &peek_n) && peek_n >= DC_SERVO_FAST_SAMPLES &&
             (dc_servo_saturated(dc_servo_pneg(peek_neg[0], peek_n)) || dc_servo_saturated(dc_servo_pneg(peek_neg[1], peek_n))))
             need = DC_SERVO_FAST_SAMPLES;
+        const uint32_t gain_epoch = s_gain_epoch;
         if (!receiver_dc_take_row(g, need, &si, &sq, neg, &samples)) continue;
         if (samples < DC_SERVO_MIN_SAMPLES) {     /* dc_servo_mean wants the full count: scale */
             si = si * (int64_t)DC_SERVO_MIN_SAMPLES / (int64_t)samples;
@@ -1328,6 +1374,22 @@ void servo_service(void)
         ++s_servo_estimates;
         if (g == s_current_gain) {
             s_servo_dc[0] = dc[0]; s_servo_dc[1] = dc[1]; s_servo_dc_us = esp_timer_get_time();
+            const bool large = abs(dc[0]) > DC_FAULT_DC_MCELLS || abs(dc[1]) > DC_FAULT_DC_MCELLS;
+            if (large && s_dco.e[g].valid != DCO_ROW_OK && !s_dco_banned[g] &&
+                dco_promote_live_row(g, gain_epoch, dc)) {
+                unheld_run = 0;
+                dc_servo_forget_step(&s_servo, sr);
+                continue;  /* the next mean describes the held codes */
+            }
+            const bool railed = (abs(dc[0]) > DC_FAULT_DC_MCELLS && dc_servo_saturated(pneg[0])) ||
+                                (abs(dc[1]) > DC_FAULT_DC_MCELLS && dc_servo_saturated(pneg[1]));
+            if (railed && gain_epoch == s_gain_epoch && g == s_current_gain &&
+                s_obs_clip_pm >= 500 && !phy_dco_held()) {
+                if (unheld_run < 3u) ++unheld_run;
+                if (unheld_run == 3u) dc_fault_mark(3u, g);
+            } else {
+                unheld_run = 0;
+            }
         }
         if (s_dco.e[g].valid != DCO_ROW_OK || s_dco_banned[g]) {
             s_adopt_run[g] = 0;
@@ -1698,14 +1760,14 @@ void cal_dc_print(rf_filter_t f)
            dco_mask_count(s_dco_preset, s_dco.lo, s_dco.hi), (unsigned long)s_dco_preset_holds);
     printf("DC_SERVO dc_mcells=%d/%d slope_mcells_per_code=%d/%d known=%u/%u pol_votes=%d/%d offset=%d/%d own_trim=%u "
            "steps=%lu writes=%lu estimates=%lu learned=%lu relearned=%lu sign_rejects=%lu turns=%lu forgotten=%lu "
-           "adopted=%lu rebased=%lu urgent_wakes=%lu fast=%lu brackets=%lu skip=%lu/%lu/%lu/%lu/%lu fault=%u\n", s_servo_dc[0], s_servo_dc[1],
+           "adopted=%lu rebased=%lu floor_promoted=%lu urgent_wakes=%lu fast=%lu brackets=%lu skip=%lu/%lu/%lu/%lu/%lu fault=%u\n", s_servo_dc[0], s_servo_dc[1],
            s_servo.slope[0], s_servo.slope[1], s_servo.known[0], s_servo.known[1], s_servo.pol_votes[0],
            s_servo.pol_votes[1], dco_offset(s_current_gain, 0), dco_offset(s_current_gain, 1),
            mrow(s_current_gain) < DC_MODEL_ROWS ? (unsigned)s_dc_model.own[mrow(s_current_gain)] : 0u,
            (unsigned long)s_servo.steps, (unsigned long)s_servo_writes, (unsigned long)s_servo_estimates,
            (unsigned long)s_servo.learned, (unsigned long)s_servo.relearned, (unsigned long)s_servo.sign_rejects,
            (unsigned long)s_servo.turns, (unsigned long)s_servo.forgotten, (unsigned long)s_dco_adopted, (unsigned long)s_dco_rebased,
-           (unsigned long)s_dc_urgent_wakes, (unsigned long)s_servo_fast, (unsigned long)s_servo.brackets,
+           (unsigned long)s_dco_floor_promoted, (unsigned long)s_dc_urgent_wakes, (unsigned long)s_servo_fast, (unsigned long)s_servo.brackets,
            (unsigned long)s_servo_skip[0], (unsigned long)s_servo_skip[1],
            (unsigned long)s_servo_skip[2], (unsigned long)s_servo_skip[3], (unsigned long)s_servo_skip[4], s_dc_fault);
     printf("DC_MODEL shared=%d/%d shared_steps=%lu local_steps=%lu settled=%u strikes=%u (dc_servo.h: one DC shift common to "
