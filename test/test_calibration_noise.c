@@ -42,15 +42,6 @@ static void make(uint8_t *s, double alpha, double cn_db)
         s[k] = (uint8_t)(((i & 15) << 4) | (q & 15));
     }
 }
-static int clip(const uint8_t *s)
-{
-    unsigned rail = 0;
-    for (unsigned k = 0; k < 256; ++k) {
-        int i = dsp_i(s[k]), q = dsp_q(s[k]);
-        rail += i == -8 || i == 7 || q == -8 || q == 7;
-    }
-    return (int)(rail * 1000u / 256u);
-}
 static void test_dc_probe_and_pass(void)
 {
     unsigned i[16] = {[15] = 100}, q[16] = {[0] = 100};
@@ -89,11 +80,11 @@ int main(void)
         cal_noise_t a = {0};
         for (unsigned w = 0; w < 96; ++w) {
             const uint8_t *part = s + w * 256;
-            cal_noise_add(&a, part, 256, clip(part));
+            cal_noise_add(&a, part, 256);
         }
         assert(cal_noise_finish(&a, &width, &nbw, &env, &clipping));
         cal_noise_t screen = {0};
-        for (unsigned w = 0; w < 24; ++w) cal_noise_add(&screen, s + w * 256, 256, clip(s + w * 256));
+        for (unsigned w = 0; w < 24; ++w) cal_noise_add(&screen, s + w * 256, 256);
         unsigned sw = dsp_psd_width_khz(screen.psd), sn = dsp_psd_nbw_khz(screen.psd);
         /* No true improvement on a measured incumbent may be screened out
          * in these independent-noise trials, including class boundaries. */
@@ -113,15 +104,15 @@ int main(void)
         cal_noise_t a = {0};
         for (unsigned w = 0; w < 96; ++w) {
             const uint8_t *part = s + (w % 24) * 256;
-            cal_noise_add(&a, part, 256, clip(part));
+            cal_noise_add(&a, part, 256);
         }
         assert(cal_noise_finish(&a, &width, &nbw, &env, &clipping));
         assert(!cal_setting_quiet(env, clipping));
     }
     cal_noise_t missing = {0};
-    for (unsigned k = 0; k < 47; ++k) cal_noise_add(&missing, s, 256, clip(s));
-    cal_noise_add(&missing, NULL, 256, 0);
-    cal_noise_add(&missing, s, 255, 0);
+    for (unsigned k = 0; k < 47; ++k) cal_noise_add(&missing, s, 256);
+    cal_noise_add(&missing, NULL, 256);
+    cal_noise_add(&missing, s, 255);
     assert(!cal_noise_finish(&missing, &width, &nbw, &env, &clipping));
     assert(!strcmp(cal_channel_quiet(s, 15, false, NULL, NULL), "probe_failed"));
     assert(!strcmp(cal_channel_quiet(s, 24, true, NULL, NULL), "video_sync"));
@@ -132,6 +123,14 @@ int main(void)
     for (unsigned k = 0; k < 24u * 256u; ++k) s[k] = (k & 1u) ? 0x77 : 0x88;  /* both rails: a large signal */
     assert(!strcmp(cal_channel_quiet(s, 24, false, NULL, NULL), "rails"));
     assert(cal_dc_gate_carrier("rails", 0, 400) && cal_dc_gate_carrier("video_sync", 0, 0));
+    cal_noise_t rails = {0};
+    for (unsigned w = 0; w < 24; ++w) cal_noise_add(&rails, s + w * 256, 256);
+    assert(!cal_noise_dc_rails(&rails));    /* both rails still count as signal evidence */
+    memset(&rails, 0, sizeof(rails));
+    memset(s, 0x87, sizeof(s));
+    for (unsigned w = 0; w < 96; ++w) cal_noise_add(&rails, s + w * 256, 256);
+    assert(cal_noise_finish(&rails, &width, &nbw, &env, &clipping));
+    assert(clipping == 1000 && cal_setting_carrier(env, clipping) && cal_noise_dc_rails(&rails));
     /* Board 2026-10-27, G83: I at -8 in every sample, Q noise around -4.5
      * cells. A DC fault for the search to fix, never "VTX on". */
     for (unsigned k = 0; k < 24u * 256u; ++k) {
