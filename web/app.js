@@ -1,7 +1,7 @@
 import { ESPLoader, Transport } from './esptool.js';
 import { CalibrationCapture } from './calibration-report.js';
 import { SerialTerminal } from './serial-terminal.js';
-import { ReceiverConsole, MENU_COMMAND_KEYS } from './receiver-console.js';
+import { ReceiverConsole, MENU_COMMAND_KEYS, OUTPUT_LEVELS, outputKeys } from './receiver-console.js';
 import { FlightLogCapture, decodeImage, summarize, secondsCsv } from './flight-log.js';
 
 const $ = id => document.getElementById(id);
@@ -769,6 +769,10 @@ const btnTerminalConnect = $('btnTerminalConnect');
 const terminalBaud = $('terminalBaud');
 const terminalStatus = $('terminalStatus');
 const shortcutButtons = [...document.querySelectorAll('[data-command]')];
+const outputLevelButtons = [...document.querySelectorAll('[data-output-level]')];
+const outputLevelStatus = $('outputLevelStatus');
+let outputStepping = null;      // { target } while g steps towards a level (older firmware)
+let outputReplyWaiter = null;   // { seen, finish } until the next OUTPUT manual reply
 const MAX_LOG_CHARS = 120000;
 // Keys whose effect the menu should show: one status report shortly after.
 // Scan and calibration report when they finish instead.
@@ -780,6 +784,9 @@ let calibrationTimer = null;
 let calibrationRequest = null;
 let commandBusy = false;
 let refreshTimer = null;
+// A reboot clears the capabilities learned from help (l, G, m ...); the
+// firmware never prints help by itself, so the next refresh asks again.
+let refreshHelp = false;
 let logPending = '';
 let logTimer = null;
 let logLinePartial = '';   // unfinished line, held until STATUS lines can be told apart
@@ -839,6 +846,12 @@ function renderReceiver() {
   const bars = signal <= 0 ? 0 : signal >= 100 ? 5 : Math.floor((signal + 19) / 20);
   for (const element of document.querySelectorAll('[data-bars]')) element.setAttribute('data-bars', String(bars));
   for (const element of document.querySelectorAll('[data-meter]')) element.style.width = `${signal}%`;
+  // AUTO OUTPUT runs on the manual 1.0x level.
+  const level = v?.output && /^AUTO\b/.test(v.output) ? '1.0x' : v?.output;
+  for (const button of outputLevelButtons) {
+    button.setAttribute('aria-pressed', String(button.dataset.outputLevel === level));
+    button.toggleAttribute('data-target', outputStepping?.target === button.dataset.outputLevel);
+  }
 }
 
 function flushLog() {
@@ -873,9 +886,11 @@ function appendSerial(text) {
   logPending = (logPending + visibleLog(text)).slice(-MAX_LOG_CHARS);
   if (!logTimer) logTimer = setTimeout(flushLog, 50);
   for (const event of receiverConsole.push(text)) {
-    if (event === 'ready') scheduleRefresh(1500);
+    if (outputReplyWaiter && event === 'refused') outputReplyWaiter.finish({ busy: true });
+    if (event === 'ready') { refreshHelp = true; scheduleRefresh(1500); }
     else if ((event === 'scan-done' || event === 'calibration-done') && !receiverConsole.reportsByItself()) scheduleRefresh(400);
   }
+  if (outputReplyWaiter && receiverConsole.outputReply !== outputReplyWaiter.seen) outputReplyWaiter.finish(receiverConsole.outputReply);
   renderReceiver();
   syncDeviceControls();
 }
@@ -887,7 +902,9 @@ function scheduleRefresh(delay = REFRESH_DELAY_MS) {
     if (serialConsole.state !== 'connected') return;
     if (commandBusy) { scheduleRefresh(200); return; }
     commandBusy = true;
-    try { await serialConsole.send('T'); } finally { commandBusy = false; syncDeviceControls(); }
+    const keys = refreshHelp ? 'hT' : 'T';
+    refreshHelp = false;
+    try { await serialConsole.send(keys); } finally { commandBusy = false; syncDeviceControls(); }
   }, delay);
 }
 
@@ -912,6 +929,7 @@ const serialConsole = new SerialTerminal({
       }
       clearTimeout(refreshTimer);
       refreshTimer = null;
+      outputReplyWaiter?.finish(null);
     }
     // onState can run during connect, after construction has completed.
     renderReceiver();
@@ -954,6 +972,15 @@ function syncDeviceControls() {
     button.title = receiverBusy && MENU_COMMAND_KEYS.has(key) ? 'The receiver ignores this until its calibration finishes'
       : button.dataset.hint || '';
   }
+  const direct = receiverConsole.supports('l');
+  for (const button of outputLevelButtons) {
+    // While g steps towards a level, another level only changes the target.
+    button.disabled = !terminalConnected || receiverBusy || (commandBusy && !outputStepping) ||
+      (!direct && !receiverConsole.supports('g'));
+    button.title = receiverBusy ? 'The receiver ignores this until its calibration finishes'
+      : `Set OUTPUT ${button.dataset.outputLevel}${direct ? '' : ' (older firmware: steps there with g, one level about every 5 s)'}. ` +
+        'Higher levels may clip video. Successful changes are saved for reboot.';
+  }
 }
 
 btnTerminalConnect.addEventListener('click', async () => {
@@ -977,6 +1004,7 @@ btnTerminalConnect.addEventListener('click', async () => {
 
 async function sendTerminalCommand(command) {
   if (commandBusy || serialConsole.state !== 'connected') return false;
+  if (/^l[0-9]$/.test(command) && receiverConsole.supports('l')) return selectOutputLevel(OUTPUT_LEVELS[Number(command[1])]);
   const button = shortcutButtons.find(b => b.dataset.command === command);
   if (command.length !== 1 || (!button && command !== '?') || !receiverConsole.supports(command)) {
     appendSerial('\n[Web terminal] Unsupported key. Use h for help; the menu needs C5VRX-5 firmware.\n');
@@ -1001,6 +1029,112 @@ async function sendTerminalCommand(command) {
 
 for (const button of shortcutButtons) {
   button.addEventListener('click', () => sendTerminalCommand(button.dataset.command));
+}
+
+// ---- OUTPUT level picker -------------------------------------------------
+// Firmware with l switches straight to the level (one verified restart).
+// Older firmware only has g: step there, one verified restart at a time,
+// waiting out the shared 5 s switch guard the firmware reports in wait_ms.
+const OUTPUT_REPLY_MS = 3000;
+const OUTPUT_GUARD_MAX_MS = 6000;
+
+function setOutputStatus(text) {
+  outputLevelStatus.hidden = !text;
+  setText(outputLevelStatus, text);
+}
+
+// Resolves with the next OUTPUT manual reply, { busy: true } for a busy
+// refusal, or null (timeout, disconnect). Arm it before sending the key.
+function waitOutputReply() {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => finish(null), OUTPUT_REPLY_MS);
+    function finish(reply) {
+      clearTimeout(timer);
+      if (outputReplyWaiter?.finish === finish) outputReplyWaiter = null;
+      resolve(reply);
+    }
+    outputReplyWaiter = { seen: receiverConsole.outputReply, finish };
+  });
+}
+
+function outputReplyText(reply, level) {
+  if (!reply) return `No reply to the ${level} request yet; the menu shows the level from the next status report.`;
+  if (reply.busy) return 'The receiver is calibrating, so it ignored the change. Try again when it finishes.';
+  if (!reply.applied) {
+    return `The receiver refused ${level}${reply.waitMs ? `: one output change every 5 s, try again in ${Math.ceil(reply.waitMs / 1000)} s` : ''}.`;
+  }
+  return '';
+}
+
+async function selectOutputLevel(level) {
+  if (serialConsole.state !== 'connected' || !OUTPUT_LEVELS.includes(level)) return false;
+  if (outputStepping) {   // g is already stepping: change where it stops
+    outputStepping.target = level;
+    renderReceiver();
+    return true;
+  }
+  if (commandBusy) return false;
+  if (receiverConsole.supports('l')) return outputDirect(level);
+  if (receiverConsole.supports('g')) return outputStep(level);
+  return false;
+}
+
+async function outputDirect(level) {
+  commandBusy = true;
+  syncDeviceControls();
+  setOutputStatus('');
+  const reply = waitOutputReply();
+  let sent = false;
+  try {
+    sent = await serialConsole.send(outputKeys('', level, true));
+  } finally {
+    commandBusy = false;
+    syncDeviceControls();
+  }
+  if (!sent) { outputReplyWaiter?.finish(null); return false; }
+  setOutputStatus(outputReplyText(await reply, level));
+  if (!receiverConsole.reportsByItself()) scheduleRefresh();
+  return true;
+}
+
+async function outputStep(level) {
+  outputStepping = { target: level };
+  commandBusy = true;
+  syncDeviceControls();
+  renderReceiver();
+  let note = '';
+  try {
+    let readyAt = 0, refusals = 0;
+    while (serialConsole.state === 'connected') {
+      const target = outputStepping.target;
+      const keys = outputKeys(receiverConsole.view().output, target, false);
+      if (keys === null) { note = 'The current level is unknown: wait for a status report, then pick the level again.'; break; }
+      if (!keys) break;
+      setOutputStatus(`Stepping to ${target} with g: ${keys.length} level${keys.length === 1 ? '' : 's'} to go, ` +
+        'one about every 5 s. Video restarts at each level. Pick another level to change where it stops.');
+      const wait = readyAt - Date.now();
+      if (wait > 0) { await new Promise(resolve => setTimeout(resolve, wait)); continue; }
+      const reply = waitOutputReply();
+      if (!(await serialConsole.send('g'))) { outputReplyWaiter?.finish(null); break; }
+      const result = await reply;
+      if (!result || result.busy) { note = outputReplyText(result, target); break; }
+      if (!result.applied && ++refusals > 3) { note = outputReplyText(result, target); break; }
+      if (result.applied) refusals = 0;
+      readyAt = Date.now() + Math.min(result.waitMs, OUTPUT_GUARD_MAX_MS) + 250;
+    }
+  } finally {
+    outputStepping = null;
+    commandBusy = false;
+    setOutputStatus(note);
+    renderReceiver();
+    syncDeviceControls();
+  }
+  if (!receiverConsole.reportsByItself()) scheduleRefresh();
+  return true;
+}
+
+for (const button of outputLevelButtons) {
+  button.addEventListener('click', () => selectOutputLevel(button.dataset.outputLevel));
 }
 
 $('commandForm').addEventListener('submit', async (event) => {

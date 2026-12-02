@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { CalibrationCapture } from './calibration-report.js';
-import { ReceiverConsole, MENU_COMMAND_KEYS } from './receiver-console.js';
+import { ReceiverConsole, MENU_COMMAND_KEYS, OUTPUT_LEVELS, outputKeys } from './receiver-console.js';
 import { FlightLogCapture, decodeImage, summarize, secondsCsv } from './flight-log.js';
 
 // Exercise the actual click handler with a mock loader: never touch USB hardware.
@@ -15,7 +15,9 @@ function harness(sourceName, packageType = 'merged', confirmed = true) {
       style: {}, handlers: {}, value: '', textContent: '', checked: false,
       classList: { toggle() {}, add() {}, remove() {} },
       addEventListener(name, fn) { this.handlers[name] = fn; },
-      setAttribute() {}, appendChild() {}, replaceChildren() {}
+      setAttribute(name, value) { (this.attributes ||= {})[name] = String(value); },
+      toggleAttribute(name, on) { (this.attributes ||= {})[name] = on; },
+      appendChild() {}, replaceChildren() {}
     });
     return elements.get(id);
   };
@@ -25,13 +27,18 @@ function harness(sourceName, packageType = 'merged', confirmed = true) {
     element.dataset = { command: match[1], hint: match[2].match(/data-hint="([^"]+)"/)?.[1] };
     return element;
   });
+  const levels = [...html.matchAll(/<button[^>]*data-output-level="([^"]+)"[^>]*>/g)].map((match, i) => {
+    const element = get(`level-${i}`);
+    element.dataset = { outputLevel: match[1] };
+    return element;
+  });
   const downloads = [], flashes = [], alerts = [], commands = [], lifecycle = [], resets = [];
   const context = vm.createContext({
-    console, URL, Date, TextDecoder, TextEncoder, CalibrationCapture, ReceiverConsole, MENU_COMMAND_KEYS, setTimeout, clearTimeout,
+    console, URL, Date, TextDecoder, TextEncoder, CalibrationCapture, ReceiverConsole, MENU_COMMAND_KEYS, OUTPUT_LEVELS, outputKeys, setTimeout, clearTimeout,
     FlightLogCapture, decodeImage, summarize, secondsCsv,
     setInterval: () => 0, clearInterval() {},
     document: { baseURI: 'https://c5vrx.com/', getElementById: get, visibilityState: 'visible',
-      querySelectorAll: selector => selector === '[data-command]' ? shortcuts : [], addEventListener() {}, createElement: () => get('option') },
+      querySelectorAll: selector => selector === '[data-command]' ? shortcuts : selector === '[data-output-level]' ? levels : [], addEventListener() {}, createElement: () => get('option') },
     navigator: { serial: { addEventListener() {} } },
     window: { confirm: () => confirmed, matchMedia: () => ({ matches: true, addEventListener() {} }) },
     SerialTerminal: class {
@@ -59,7 +66,7 @@ function harness(sourceName, packageType = 'merged', confirmed = true) {
     ] };
     githubReleases = [rel]; githubAlphaBuilds = [rel]; githubHwxBuilds = [rel];
   `, context);
-  return { get, context, downloads, flashes, alerts, commands, lifecycle, resets, shortcuts, click: () => get('btnFlash').handlers.click() };
+  return { get, context, downloads, flashes, alerts, commands, lifecycle, resets, shortcuts, levels, click: () => get('btnFlash').handlers.click() };
 }
 
 for (const remote of ['github', 'alpha', 'hwx']) {
@@ -160,6 +167,85 @@ test('a menu command is followed by one status refresh; browsing sends nothing',
   await h.shortcuts.find(b => b.dataset.command === 'n').handlers.click();
   await new Promise(resolve => setTimeout(resolve, 800));
   assert.deepEqual(h.commands, ['c', 'T', 'n'], 'moving the goggle cursor changes no reported value');
+});
+
+// A receiver that answers l + digit and g like main/control.c output_apply().
+function outputReceiver(h, { direct, level = '1.0x', refuse = false }) {
+  const cycle = ['1.0x', '1.5x', '2.0x', '2.5x', '3.0x', '3.5x', '4.0x', '4.5x', '5.0x', '0.5x'];
+  const help = direct ? '  l OUTPUT direct + digit: 0=0.5x 1=1.0x ... 9=5.0x\n' : '';
+  h.context.appendSerial(`C5VRX-5 keys: T status\n${help}STATUS channel=R1 output=${level} busy=0\n`);
+  const state = { level };
+  h.context.reply = text => {
+    let next = null;
+    if (text === 'g') next = cycle[(cycle.indexOf(state.level) + 1) % cycle.length];
+    else if (/^l[0-9]$/.test(text)) next = OUTPUT_LEVELS[Number(text[1])];
+    if (!next) return;
+    if (!refuse) state.level = next;
+    const line = `OUTPUT manual ${state.level} result=${refuse ? 'refused wait_ms=4100' : 'applied wait_ms=0'}\n`;
+    setTimeout(() => h.context.appendSerial(line), 5);
+  };
+  vm.runInContext('{ const send = serialConsole.send.bind(serialConsole); serialConsole.send = async t => { const ok = await send(t); reply(t); return ok; }; }', h.context);
+  return state;
+}
+const connectedHarness = () => {
+  const h = harness('alpha');
+  vm.runInContext("isConnected = false; serialConsole.state = 'connected'; globalThis.appendSerial = appendSerial;", h.context);
+  return h;
+};
+const levelButton = (h, level) => h.levels.find(b => b.dataset.outputLevel === level);
+
+test('output level buttons switch directly with l on firmware that has it', async () => {
+  const h = connectedHarness();
+  const rx = outputReceiver(h, { direct: true });
+  assert.equal(h.levels.length, 10);
+  assert.equal(levelButton(h, '1.0x').attributes['aria-pressed'], 'true');
+  assert.equal(levelButton(h, '3.5x').disabled, false);
+  await levelButton(h, '3.5x').handlers.click();
+  assert.deepEqual(h.commands, ['l6'], 'one direct selection, no g steps');
+  assert.equal(rx.level, '3.5x');
+  assert.equal(levelButton(h, '3.5x').attributes['aria-pressed'], 'true');
+  assert.equal(h.get('outputLevelStatus').hidden, true);
+  h.get('commandInput').value = 'l0';
+  await h.get('commandForm').handlers.submit({ preventDefault() {} });
+  assert.deepEqual(h.commands, ['l6', 'l0'], 'typed l + digit is accepted');
+  assert.equal(rx.level, '0.5x');
+});
+
+test('a refused direct selection explains the 5 s switch guard', async () => {
+  const h = connectedHarness();
+  outputReceiver(h, { direct: true, refuse: true });
+  await levelButton(h, '5.0x').handlers.click();
+  assert.deepEqual(h.commands, ['l9']);
+  assert.equal(h.get('outputLevelStatus').hidden, false);
+  assert.match(h.get('outputLevelStatus').textContent, /refused 5\.0x.*try again in 5 s/);
+});
+
+test('older firmware steps to the picked level with g, one reply at a time', async () => {
+  const h = connectedHarness();
+  const rx = outputReceiver(h, { direct: false, level: '4.5x' });
+  assert.equal(levelButton(h, '1.0x').disabled, false, 'g firmware still gets the picker');
+  await levelButton(h, '0.5x').handlers.click();   // 4.5x -> 5.0x -> 0.5x
+  assert.deepEqual(h.commands, ['g', 'g']);
+  assert.equal(rx.level, '0.5x');
+  assert.equal(vm.runInContext('outputStepping', h.context), null);
+  assert.equal(vm.runInContext('commandBusy', h.context), false);
+  h.get('commandInput').value = 'l3';
+  await h.get('commandForm').handlers.submit({ preventDefault() {} });
+  assert.deepEqual(h.commands, ['g', 'g'], 'l is not sent to firmware without it');
+});
+
+test('a receiver reboot while connected asks for help again, so l comes back', async () => {
+  const h = connectedHarness();
+  outputReceiver(h, { direct: true });
+  assert.equal(vm.runInContext("receiverConsole.supports('l')", h.context), true);
+  h.context.appendSerial('C5VRX5 v5.0.300 ready: R1 5658 MHz\n');
+  assert.equal(vm.runInContext("receiverConsole.supports('l')", h.context), false, 'the boot line clears capabilities');
+  await new Promise(resolve => setTimeout(resolve, 1600));
+  assert.deepEqual(h.commands, ['hT'], 'the post-boot refresh includes h');
+  h.context.appendSerial('C5VRX-5 keys: T status\n  l OUTPUT direct + digit: 0=0.5x 1=1.0x ... 9=5.0x\n');
+  assert.equal(vm.runInContext("receiverConsole.supports('l')", h.context), true);
+  await levelButton(h, '2.5x').handlers.click();
+  assert.deepEqual(h.commands, ['hT', 'l4'], 'direct, not g steps');
 });
 
 test('Pages deployment fingerprints every module app.js imports', () => {

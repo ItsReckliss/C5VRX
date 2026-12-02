@@ -5,6 +5,14 @@
 #include <stdint.h>
 #include <stdbool.h>
 #define OUTPUT_LEVELS 10
+/* Console l + digit selects a level directly, ascending by gain:
+ * '0' = 0.5x, '1' = 1.0x, '2' = 1.5x ... '9' = 5.0x. Returns the level
+ * index (0 = 1.0x ... 8 = 5.0x, 9 = 0.5x), or -1 for any other key. */
+static inline int output_level_from_digit(char digit)
+{
+    if (digit < '0' || digit > '9') return -1;
+    return digit == '0' ? 9 : digit - '1';
+}
 /* AUTO OUTPUT (output_auto.h): an affine output word instead of a manual
  * level. The measured sync tip (source DAC code) goes to OUTPUT_AFFINE_TIP and
  * everything around it is multiplied by gain_q3 / 8, saturated to the DAC.

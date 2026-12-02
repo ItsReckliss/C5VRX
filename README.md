@@ -276,7 +276,8 @@ case-sensitive, without Enter; `h` lists what your firmware supports.
 | `T` / `h` | Status / help |
 | `b` / `c` / `s` | Next band / next channel / scan |
 | `o` / `n` / `x` / `e` | Open menu / next item / select / exit |
-| `v` / `g` / `G` | Video standard / output level / gain |
+| `v` / `g` / `G` | Video standard / next output level / gain |
+| `l` + digit | Output level directly: `0` = 0.5x, `1` = 1.0x ... `9` = 5.0x |
 | `F` / `B` / `C` | Calibrate current filter / full RF optimization / read-only calibration report |
 | `Z` | DAC self-test (ground only) |
 | `D` / `R` | Health report / per-second field diagnostics |

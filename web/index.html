@@ -406,7 +406,20 @@
                 <div role="tabpanel" id="pane-output" aria-labelledby="menu-output" hidden>
                   <h2>OUTPUT LEVEL</h2>
                   <dl class="readouts"><div><dt>Level</dt><dd data-value="output">—</dd></div></dl>
-                  <p class="hint">Cycles 0.5x to 5.0x in 0.5x steps. Verified changes are saved and restored at boot; the default is 1.0x. Higher levels can clip: check sync and white into 75 ohm.</p>
+                  <p class="hint">Pick a level from 0.5x to 5.0x. Verified changes are saved and restored at boot; the default is 1.0x. Higher levels can clip: check sync and white into 75 ohm. Firmware advertising <kbd>l</kbd> in its help switches in one step; older firmware steps there with <kbd>g</kbd>, one verified restart about every 5 s, through each level on the way.</p>
+                  <div class="command-buttons output-levels" role="group" aria-label="Output level">
+                    <button type="button" class="command-button" data-output-level="0.5x" aria-pressed="false" disabled>0.5x</button>
+                    <button type="button" class="command-button" data-output-level="1.0x" aria-pressed="false" disabled>1.0x</button>
+                    <button type="button" class="command-button" data-output-level="1.5x" aria-pressed="false" disabled>1.5x</button>
+                    <button type="button" class="command-button" data-output-level="2.0x" aria-pressed="false" disabled>2.0x</button>
+                    <button type="button" class="command-button" data-output-level="2.5x" aria-pressed="false" disabled>2.5x</button>
+                    <button type="button" class="command-button" data-output-level="3.0x" aria-pressed="false" disabled>3.0x</button>
+                    <button type="button" class="command-button" data-output-level="3.5x" aria-pressed="false" disabled>3.5x</button>
+                    <button type="button" class="command-button" data-output-level="4.0x" aria-pressed="false" disabled>4.0x</button>
+                    <button type="button" class="command-button" data-output-level="4.5x" aria-pressed="false" disabled>4.5x</button>
+                    <button type="button" class="command-button" data-output-level="5.0x" aria-pressed="false" disabled>5.0x</button>
+                  </div>
+                  <p id="outputLevelStatus" class="hint" role="status" hidden></p>
                   <button type="button" class="command-button" data-command="g" data-hint="Cycle OUTPUT 0.5 to 5.0x in 0.5x steps? Higher levels may clip video. Successful changes are saved for reboot." disabled>Next output level <kbd>g</kbd></button>
                 </div>
                 <div role="tabpanel" id="pane-decoder" aria-labelledby="menu-decoder" hidden>

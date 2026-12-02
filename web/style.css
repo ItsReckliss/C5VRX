@@ -164,6 +164,10 @@ summary { cursor: pointer; color: #b0b7c1; min-height: 32px; }
 .command-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
 .command-button { display: inline-flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; padding: 8px 11px; border: 1px solid var(--line-strong); background: var(--panel); color: var(--text-2); font-size: 12px; cursor: pointer; }
 .command-button:hover:not(:disabled) { background: #2a3038; border-color: #667180; }
+.output-levels { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); margin-top: 14px; }
+.receiver-content .output-levels .command-button { margin-top: 0; justify-content: center; font-family: var(--mono); }
+.output-levels .command-button[aria-pressed="true"] { background: #4b5664; border-color: #fff; color: #fff; }
+.output-levels .command-button[data-target] { border-style: dashed; border-color: #fff; }
 .shortcut-details { margin-top: 14px; padding-top: 10px; }
 .shortcut-details summary { font-size: 12px; }
 .shortcut-details[open] summary { margin-bottom: 12px; }

@@ -1,6 +1,7 @@
 /* C5VRX-5 by Twotoz and the C5VRX contributors: USB serial console.
  * Polled, never paces the realtime path. */
 #include "receiver.h"
+#include "output_level.h"
 #include "sense_lab.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -191,6 +192,7 @@ static void help(void)
 {
     printf("C5VRX-5 keys: T status, C calibration data dump (read only), D range/health report, M gain map (for a preset), R per-second FIELD_DIAG lines on/off,\n"
            "  g OUTPUT 0.5x..5.0x in 0.5x steps (saved after application; restored at boot),\n"
+           "  l OUTPUT direct + digit: 0=0.5x 1=1.0x 2=1.5x ... 9=5.0x (one verified restart; saved like g),\n"
            "  G RX gain LEVEL -> KEEL (KEEL-1) -> RSSI -> MAX -> fixed G78..G24 (models kept across reboots; MAX/fixed: next boot LEVEL),\n"
            "  A live VTX profile switch on/off (continuous matching every 30 s; off = report only),\n"
            "  m decoder U80P64-R1 <-> U85Q (verified restart, saved; video stops briefly),\n"
@@ -238,6 +240,7 @@ static void console_task(void *arg)
     for (;;) {
         uint8_t c;
         static int64_t sense_until;   /* S waits 5 s for the suite key */
+        static int64_t level_until;   /* l waits 5 s for the OUTPUT digit */
         while (xQueueReceive(s_keys, &c, pdMS_TO_TICKS(100)) == pdTRUE) {
             if (sense_until && esp_timer_get_time() < sense_until && sense_lab_suite_valid((char)c)) {
                 sense_until = 0;
@@ -246,8 +249,23 @@ static void console_task(void *arg)
                 continue;
             }
             sense_until = 0;
+            if (level_until) {
+                const bool waiting = esp_timer_get_time() < level_until;
+                level_until = 0;
+                const int level = waiting ? output_level_from_digit((char)c) : -1;
+                if (level >= 0) {
+                    int command = CONTROL_OUTPUT_SET + level;
+                    if (s_commands) (void)xQueueSend(s_commands, &command, 0);
+                    continue;
+                }
+                if (waiting) printf("OUTPUT select cancelled (l needs a digit 0..9)\n");
+            }
             switch (c) {
             case 'S': sense_lab_help(); sense_until = esp_timer_get_time() + 5000000; break;
+            case 'l':
+                printf("OUTPUT select: press 0..9 within 5 s (0=0.5x 1=1.0x 2=1.5x ... 9=5.0x)\n");
+                level_until = esp_timer_get_time() + 5000000;
+                break;
             case 'T': status(); break;
             case 'I': snapshot(); break;
             case 'J': frame_sweep(); break;

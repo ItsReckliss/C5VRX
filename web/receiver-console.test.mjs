@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { MENU_COMMAND_KEYS, ReceiverConsole } from './receiver-console.js';
+import { MENU_COMMAND_KEYS, OUTPUT_LEVELS, ReceiverConsole, outputKeys } from './receiver-console.js';
 
 test('fw= names the exact build: PR channels share one version string', () => {
   const state = new ReceiverConsole();
@@ -63,6 +63,48 @@ test('every web shortcut is an actual current console byte, with its warning as 
       assert.match(markup, /data-hint=/, `${key} requires its action warning`);
     assert.doesNotMatch(markup, /data-confirm=/, 'menu commands never open a browser popup');
   }
+});
+
+test('l (direct OUTPUT) needs firmware that advertises it, and a reboot clears it', () => {
+  const state = new ReceiverConsole();
+  state.push('C5VRX5 v5.0.200 ready: R1 5658 MHz\n  g OUTPUT 0.5x..5.0x in 0.5x steps\n');
+  assert.equal(state.supports('g'), true);
+  assert.equal(state.supports('l'), false, 'older firmware only steps');
+  state.push('  l OUTPUT direct + digit: 0=0.5x 1=1.0x 2=1.5x ... 9=5.0x (one verified restart; saved like g),\n');
+  assert.equal(state.supports('l'), true);
+  state.push('C5VRX5 v5.0.199 ready: R1 5658 MHz\n');
+  assert.equal(state.supports('l'), false, 'a reboot requires fresh capability reports');
+});
+
+test('the firmware help line enables l', () => {
+  const source = fs.readFileSync(new URL('../main/console.c', import.meta.url), 'utf8');
+  const line = source.match(/"(  l OUTPUT direct [^"]*)\\n"/);
+  assert.ok(line, 'console.c help advertises l');
+  const state = new ReceiverConsole();
+  state.push(`C5VRX-5 keys: T status\n${line[1]}\n`);
+  assert.equal(state.supports('l'), true);
+});
+
+test('outputKeys: one direct selection, or the g steps through the firmware cycle', () => {
+  assert.deepEqual(OUTPUT_LEVELS.map(level => outputKeys('2.0x', level, true)), ['l0', 'l1', 'l2', 'l3', 'l4', 'l5', 'l6', 'l7', 'l8', 'l9']);
+  assert.equal(outputKeys('1.0x', '1.0x', false), '');
+  assert.equal(outputKeys('1.0x', '3.0x', false), 'gggg');
+  assert.equal(outputKeys('4.5x', '0.5x', false), 'gg', 'the cycle goes 5.0x -> 0.5x');
+  assert.equal(outputKeys('0.5x', '1.0x', false), 'g', 'and 0.5x -> 1.0x');
+  assert.equal(outputKeys('1.5x', '1.0x', false), 'g'.repeat(9));
+  assert.equal(outputKeys('AUTO 1.25x', '1.5x', false), 'g', 'AUTO OUTPUT runs on manual 1.0x');
+  assert.equal(outputKeys('', '2.0x', false), null, 'unknown level: no blind steps');
+  assert.equal(outputKeys('1.0x', '6.0x', true), null);
+});
+
+test('OUTPUT manual replies record applied and refused changes', () => {
+  const state = new ReceiverConsole();
+  state.push('C5VRX5 version=v5.0.9\nOUTPUT level=1.0x live=1\n');
+  assert.deepEqual(state.push('OUTPUT manual 3.0x result=applied wait_ms=5000 WARNING: may clip wide VTX; verify sync/white into 75 ohm\n', 10), ['changed']);
+  assert.deepEqual(state.outputReply, { level: '3.0x', applied: true, waitMs: 5000, at: 10 });
+  assert.deepEqual(state.push('OUTPUT manual 3.0x result=refused wait_ms=4200 WARNING: may clip\n', 20), ['output-refused']);
+  assert.deepEqual(state.outputReply, { level: '3.0x', applied: false, waitMs: 4200, at: 20 });
+  assert.equal(state.view().output, '3.0x');
 });
 
 test('command acknowledgements update the menu before the next status report', () => {

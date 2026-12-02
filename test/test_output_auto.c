@@ -162,6 +162,25 @@ int main(void)
         assert(feed(&a, vtx(0.69, 1.0, 25.0), 3, &now, &seed, true) == 1);
         ++checks;
     }
+    /* 8. Console l + digit: '0'..'9' select 0.5x..5.0x ascending (the
+     * transport_output_name order is 1.0x..5.0x, then 0.5x); other keys none.
+     * Gain read from the map: 4 codes above the porch move 8 x gain codes. */
+    {
+        bool seen[OUTPUT_LEVELS] = {false};
+        for (char d = '0'; d <= '9'; ++d) {
+            const int level = output_level_from_digit(d);
+            assert(level >= 0 && level < OUTPUT_LEVELS && !seen[level]);
+            seen[level] = true;
+            const int twice_gain = d == '0' ? 1 : d - '0' + 1;   /* 0.5x, 1.0x .. 5.0x */
+            const int rise = (int)(output_entry(25, (unsigned)level, NULL) & 63u) -
+                             (int)(output_entry(21, (unsigned)level, NULL) & 63u);
+            assert(rise == 2 * twice_gain);
+        }
+        assert(output_level_from_digit('/') == -1 && output_level_from_digit(':') == -1);
+        assert(output_level_from_digit('l') == -1 && output_level_from_digit('g') == -1);
+        assert(output_level_from_digit('\0') == -1);
+        ++checks;
+    }
     printf("PASS: AUTO OUTPUT affine word and policy (%u checks)\n", checks);
     return 0;
 }

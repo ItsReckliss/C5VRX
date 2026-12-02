@@ -13,6 +13,24 @@ export const MENU_COMMAND_KEYS = new Set(['o', 'e', 'v', 'f', 'n', 'x', 'c', 'b'
 // Decoders the current firmware cycles with m (main/receiver.h order).
 export const DECODERS = ['U80P64-R1', 'U85Q', 'U50P64-R1', 'D32-R2'];
 
+// OUTPUT levels, ascending: console l + digit selects OUTPUT_LEVELS[digit].
+export const OUTPUT_LEVELS = ['0.5x', '1.0x', '1.5x', '2.0x', '2.5x', '3.0x', '3.5x', '4.0x', '4.5x', '5.0x'];
+// The order g steps through (main/transport.c transport_output_name).
+export const OUTPUT_CYCLE = [...OUTPUT_LEVELS.slice(1), OUTPUT_LEVELS[0]];
+
+// Keys that take the receiver from OUTPUT level `from` to `to`: one direct
+// selection where the firmware has l, otherwise g steps (each one a verified
+// restart). AUTO OUTPUT only runs on the manual 1.0x level. null: unknown.
+export function outputKeys(from, to, direct) {
+  const target = OUTPUT_LEVELS.indexOf(to);
+  if (target < 0) return null;
+  if (direct) return `l${target}`;
+  const start = OUTPUT_CYCLE.indexOf(/^AUTO\b/.test(from || '') ? '1.0x' : from);
+  if (start < 0) return null;
+  const steps = (OUTPUT_CYCLE.indexOf(to) - start + OUTPUT_CYCLE.length) % OUTPUT_CYCLE.length;
+  return 'g'.repeat(steps);
+}
+
 const FIELDS = /(?:^|\s)(\w+)=([^\s]+)/g;
 const fields = (line, target = {}) => {
   for (const match of line.matchAll(FIELDS)) target[match[1]] = match[2];
@@ -33,6 +51,8 @@ export class ReceiverConsole {
     this.dacTest = false;
     this.decoderControl = false;
     this.filterControl = false;
+    this.outputSelect = false;
+    this.outputReply = null;   // last OUTPUT manual reply: { level, applied, waitMs, at }
     this.control = {};
     this.demod = null;
     this.dac = {};
@@ -76,7 +96,8 @@ export class ReceiverConsole {
         this.demod = null;
         this.output = {};
         this.gain = {};
-        this.directMenu = this.gainControl = this.dacTest = this.decoderControl = this.filterControl = false;
+        this.directMenu = this.gainControl = this.dacTest = this.decoderControl = this.filterControl = this.outputSelect = false;
+        this.outputReply = null;
         this.dac = {};
         this.scan = { active: false, candidates: 0, result: '', channel: '' };
         this.refused = '';
@@ -93,6 +114,7 @@ export class ReceiverConsole {
     if (/^\s+G RX gain /.test(line)) this.gainControl = true;
     if (/^\s+Z DAC self-test /.test(line)) this.dacTest = true;
     if (/^\s+m decoder /.test(line)) this.decoderControl = true;
+    if (/^\s+l OUTPUT direct /.test(line)) this.outputSelect = true;
     if (/^\s+v video standard [^,]+, f analog filter /.test(line)) this.filterControl = true;
 
     if (line.startsWith('C5VRX5 version=')) {
@@ -157,7 +179,7 @@ export class ReceiverConsole {
       if (wasStartup && hb.startup === '0') events.add('calibration-done');
       if (hb.busy !== undefined) this.setBusy(hb.busy === '1', events);
     } else {
-      this.acknowledgement(line, events);
+      this.acknowledgement(line, events, now);
     }
   }
 
@@ -173,7 +195,7 @@ export class ReceiverConsole {
     return this.busy || (!this.busyReported && this.heartbeat.startup === '1');
   }
 
-  acknowledgement(line, events) {
+  acknowledgement(line, events, now = Date.now()) {
     let match;
     if ((match = line.match(/^COMMAND (\S) refused=busy/))) {
       this.busy = true;
@@ -182,9 +204,11 @@ export class ReceiverConsole {
     } else if ((match = line.match(/^\[CHANNEL\] (\S+) (\d+) MHz/))) {
       Object.assign(this.control, { channel: match[1], freq: match[2], afc_locked: '0', signal: undefined, detected: undefined });
       events.add('changed');
-    } else if ((match = line.match(/^OUTPUT manual (\S+) result=applied/))) {
-      this.output.level = match[1];
-      events.add('changed');
+    } else if ((match = line.match(/^OUTPUT manual (.+?) result=(applied|refused)(?: wait_ms=(\d+))?/))) {
+      const applied = match[2] === 'applied';
+      if (applied) this.output.level = match[1];
+      this.outputReply = { level: match[1], applied, waitMs: Number(match[3] || 0), at: now };
+      events.add(applied ? 'changed' : 'output-refused');
     } else if ((match = line.match(/^KP ladder (OFF|AUTO kp \+ LP|AUTO kp)/))) {
       this.control.kp_auto = match[1] === 'OFF' ? '0' : match[1] === 'AUTO kp' ? '1' : '2';
       events.add('changed');
@@ -262,6 +286,7 @@ export class ReceiverConsole {
     if (key === 'Z') return this.current && this.dacTest;
     if (key === 'm') return this.current && this.decoderControl;
     if (key === 'f') return this.current && this.filterControl;
+    if (key === 'l') return this.current && this.outputSelect;
     if (['K', 'k', 'j', 'P', 'O', 'H', 'U'].includes(key)) return false;
     return ['T', 'h', '?'].includes(key) || (this.current && (!['v', 'e'].includes(key) || this.directMenu));
   }

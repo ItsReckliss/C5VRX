@@ -403,13 +403,28 @@ static void menu_action(void)
     if (s_menu_active) menu_render();
 }
 
+/* Manual OUTPUT (g steps, l + digit selects): one verified restart behind
+ * the shared 5 s guard; the web menu parses this line. */
+static void output_apply(unsigned level)
+{
+    bool ok = transport_set_output(level);
+    printf("OUTPUT manual %s result=%s wait_ms=%lu%s\n", transport_output_name(),
+           ok ? "applied" : "refused", (unsigned long)transport_switch_wait_ms(),
+           transport_output() == 9 ? " (low swing: halves noise & clipping; requires sensitive sync)" :
+           (transport_output() ? " WARNING: may clip wide VTX; verify sync/white into 75 ohm" : ""));
+    if (s_menu_active) menu_render();
+}
+
 static void command(int c, unsigned *menu_idle)
 {
     *menu_idle = 0;
+    const bool output_set = c >= CONTROL_OUTPUT_SET && c < CONTROL_OUTPUT_SET + OUTPUT_LEVELS;
     if (menu_status_active()) {   /* a calibration owns the picture */
-        printf("COMMAND %c refused=busy (a calibration or lane test owns the picture; retry when it ends)\n", c);
+        printf("COMMAND %c refused=busy (a calibration or lane test owns the picture; retry when it ends)\n",
+               output_set ? 'l' : c);
         return;
     }
+    if (output_set) { output_apply((unsigned)(c - CONTROL_OUTPUT_SET)); return; }
     switch (c) {
     case 'G': receiver_set_gain_mode(receiver_gain_mode_next(receiver_gain_mode()), true); prefs_save(); break;
     /* Decoder P64 -> U85Q -> U50P64: a verified restart behind the shared 5 s guard. */
@@ -438,16 +453,7 @@ static void command(int c, unsigned *menu_idle)
                                    : "report only, PENDING for the next boot or CALIBRATE");
         break;
     }
-    case 'g': {
-        unsigned next = (transport_output() + 1u) % OUTPUT_LEVELS;
-        bool ok = transport_set_output(next);
-        printf("OUTPUT manual %s result=%s wait_ms=%lu%s\n", transport_output_name(),
-               ok ? "applied" : "refused", (unsigned long)transport_switch_wait_ms(),
-               transport_output() == 9 ? " (low swing: halves noise & clipping; requires sensitive sync)" :
-               (transport_output() ? " WARNING: may clip wide VTX; verify sync/white into 75 ohm" : ""));
-        if (s_menu_active) menu_render();
-        break;
-    }
+    case 'g': output_apply((transport_output() + 1u) % OUTPUT_LEVELS); break;
     default: break;
     }
 }
